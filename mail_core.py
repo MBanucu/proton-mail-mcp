@@ -1,8 +1,9 @@
 """Shared, read-only mail core for the proton-mail CLI and the MCP server.
 
 Stage 1 of issue #1: read-only folder/message access, health checks and a
-metadata-only audit log. Nothing in this module sends mail, writes to mailboxes
-or stores message bodies.
+metadata-only audit log. Stage 2 safeguards: versioned preview hash, the
+idempotency send ledger and Sent-copy verification. Nothing in this module
+stores message bodies; the send path itself is wired in a later change.
 
 Safety rules from the design (Revision 4):
 - Proton and hydroxide accounts are pinned to loopback; host/port overrides in
@@ -27,7 +28,7 @@ import ssl
 import stat
 import subprocess
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email import message_from_bytes
 from email.header import decode_header, make_header
 from email.utils import parsedate_to_datetime
@@ -122,6 +123,28 @@ class AuthRequired(MailError):
 
 class LockBusy(MailError):
     code = "lock_busy"
+
+
+class DuplicateSend(MailError):
+    """The idempotency key already has a send row; the old receipt is attached."""
+
+    code = "already_sent"
+
+    def __init__(self, message: str, receipt: dict | None = None):
+        super().__init__(message)
+        self.receipt = receipt
+
+
+class PreviewMismatch(MailError):
+    """The preview hash does not match the stored previewed row for this key."""
+
+    code = "preview_mismatch"
+
+
+class SendBlocked(MailError):
+    """The key is not in a sendable state, or the identical-content guard refused it."""
+
+    code = "send_blocked"
 
 
 # --------------------------------------------------------------------------- config
@@ -584,11 +607,363 @@ def _require_sent(cfg: dict, folders: list[dict]) -> str:
     return f"{cfg['sent']} present"
 
 
+# --------------------------------------------------------------------------- stage 2: preview hash
+HASH_VERSION = "v1"
+IDENTICAL_CONTENT_WINDOW_DAYS = 30
+LEDGER_FILE = "send-ledger.json"
+DEFAULT_VERIFY_ATTEMPTS = 5
+DEFAULT_VERIFY_DELAY = 1.0
+
+# Keys that must never reach the ledger or the audit trail.
+LEDGER_FORBIDDEN_KEYS = {"body", "subject", "snippet", "text", "password", "token", "attachment_bytes"}
+
+
+def _norm_body(body: Any) -> str:
+    """Normalize line endings so LF and CRLF drafts hash the same."""
+    if body is None:
+        return ""
+    return str(body).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _norm_addrs(value: Any) -> list[str]:
+    """Normalize a recipient field: lowercase, trimmed, deduplicated, sorted."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, dict):
+        items = [value.get("email", "")]
+    else:
+        items = []
+        for entry in value:
+            items.append(entry.get("email", "") if isinstance(entry, dict) else entry)
+    return sorted({str(item).strip().lower() for item in items if item and str(item).strip()})
+
+
+def _norm_optional(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def preview_hash(draft: dict) -> str:
+    """Return the versioned approval hash over the draft content.
+
+    Covers account/From, normalized To/Cc/Bcc, Reply-To, In-Reply-To and
+    References, subject, normalized body hash and ordered attachments. Generated
+    Date and Message-ID headers are excluded: they are created at send time.
+    """
+    attachments = []
+    for item in draft.get("attachments") or []:
+        entry = item if isinstance(item, dict) else {}
+        attachments.append({
+            "name": str(entry.get("name", "")),
+            "size": int(entry.get("size", 0) or 0),
+            "sha256": str(entry.get("sha256", "")).lower(),
+        })
+    references = draft.get("references") or []
+    if isinstance(references, str):
+        references = [references]
+    payload = {
+        "hash_version": HASH_VERSION,
+        "account": draft.get("account"),
+        "from": str(draft.get("from") or "").strip().lower(),
+        "to": _norm_addrs(draft.get("to")),
+        "cc": _norm_addrs(draft.get("cc")),
+        "bcc": _norm_addrs(draft.get("bcc")),
+        "reply_to": _norm_optional(draft.get("reply_to")),
+        "in_reply_to": _norm_optional(draft.get("in_reply_to")),
+        "references": [str(item).strip() for item in references if str(item).strip()],
+        "subject": str(draft.get("subject") or ""),
+        "body_sha256": hashlib.sha256(_norm_body(draft.get("body")).encode("utf-8")).hexdigest(),
+        "attachments": attachments,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------- stage 2: idempotency ledger
+class SendLedger:
+    """Owner-only send ledger keyed by idempotency key.
+
+    States: previewed -> sending -> sent_verified | send_failed |
+    send_unknown | sent_unverified. A key never returns to previewed once it
+    leaves it. The ledger stores hashes and metadata only, never bodies.
+    """
+
+    def __init__(self, state_dir: Path | None = None):
+        self.state_dir = _state_dir(state_dir)
+        self.path = self.state_dir / LEDGER_FILE
+
+    def _load(self) -> dict[str, dict]:
+        if not self.path.exists():
+            return {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise MailError(f"send ledger is unreadable: {type(exc).__name__}") from exc
+        rows = data.get("rows") if isinstance(data, dict) else None
+        if not isinstance(rows, dict):
+            raise MailError("send ledger is corrupt")
+        return rows
+
+    def _write(self, rows: dict[str, dict]) -> None:
+        payload = json.dumps({"hash_version": HASH_VERSION, "rows": rows}, sort_keys=True, indent=1) + "\n"
+        tmp = self.path.with_name(f".{LEDGER_FILE}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+            os.chmod(self.path, 0o600)
+            dir_fd = os.open(self.state_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+
+    def lookup(self, key: str) -> dict | None:
+        with state_lock(self.state_dir):
+            row = self._load().get(key)
+        return dict(row) if row else None
+
+    def record_preview(self, key: str, preview_hash: str, *, approval_ref: str | None = None,
+                       **meta: Any) -> dict:
+        """Store a dry-run previewed row binding the key to the preview hash."""
+        if not key or not preview_hash:
+            raise MailError("an idempotency key and preview hash are required")
+        bad = LEDGER_FORBIDDEN_KEYS & set(meta)
+        if bad:
+            raise ValueError(f"ledger metadata must not include {sorted(bad)}")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with state_lock(self.state_dir):
+            rows = self._load()
+            existing = rows.get(key)
+            if existing is not None:
+                state = existing.get("state")
+                if existing.get("preview_hash") == preview_hash:
+                    if state == "previewed":
+                        return dict(existing)
+                    raise DuplicateSend(f"idempotency key {key!r} already exists in state {state}",
+                                        receipt=dict(existing))
+                if state == "previewed":
+                    raise PreviewMismatch(f"idempotency key {key!r} is already previewed with a different hash")
+                raise PreviewMismatch(f"idempotency key {key!r} exists in state {state} with a different hash")
+            row = {
+                "key": key,
+                "state": "previewed",
+                "preview_hash": preview_hash,
+                "hash_version": HASH_VERSION,
+                "created_at": now,
+                "updated_at": now,
+            }
+            if approval_ref:
+                row["approval_ref"] = str(approval_ref)
+            for name, value in meta.items():
+                if value is not None:
+                    row[name] = value
+            rows[key] = row
+            self._write(rows)
+            return dict(row)
+
+    def _identical_content(self, rows: dict[str, dict], key: str, digest: str) -> str | None:
+        window_start = datetime.now(timezone.utc) - timedelta(days=IDENTICAL_CONTENT_WINDOW_DAYS)
+        for other_key, other in rows.items():
+            if other_key == key or other.get("preview_hash") != digest:
+                continue
+            if other.get("state") not in {"sending", "sent_verified", "sent_unverified", "send_unknown"}:
+                continue
+            stamp = other.get("sent_at") or other.get("updated_at") or other.get("created_at")
+            if stamp:
+                try:
+                    when = datetime.fromisoformat(str(stamp))
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    if when < window_start:
+                        continue
+                except ValueError:
+                    pass
+            return other_key
+        return None
+
+    def begin_send(self, key: str, preview_hash: str) -> dict:
+        """Move a previewed row with the matching hash to sending, before SMTP opens."""
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with state_lock(self.state_dir):
+            rows = self._load()
+            row = rows.get(key)
+            if row is None:
+                raise SendBlocked(f"idempotency key {key!r} has no previewed row; run a dry-run first")
+            state = row.get("state")
+            if row.get("preview_hash") != preview_hash:
+                raise PreviewMismatch(f"preview_hash for key {key!r} does not match the stored {state} row")
+            if state == "sent_verified":
+                raise DuplicateSend(f"idempotency key {key!r} was already sent", receipt=dict(row))
+            if state != "previewed":
+                raise SendBlocked(f"idempotency key {key!r} is in state {state} and cannot be sent")
+            conflict = self._identical_content(rows, key, preview_hash)
+            if conflict:
+                raise SendBlocked(
+                    f"identical content was already sent under key {conflict!r}; "
+                    f"preview the draft again with a new key or add an explicit override"
+                )
+            row["state"] = "sending"
+            row["updated_at"] = now
+            rows[key] = row
+            self._write(rows)
+            return dict(row)
+
+    def _transition(self, key: str, change: dict) -> dict:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with state_lock(self.state_dir):
+            rows = self._load()
+            row = rows.get(key)
+            if row is None:
+                raise MailError(f"unknown idempotency key {key!r}")
+            row.update(change)
+            row["updated_at"] = now
+            rows[key] = row
+            self._write(rows)
+            return dict(row)
+
+    def mark_sent(self, key: str, message_id: str, sent_uid: str | None = None) -> dict:
+        return self._transition(key, {
+            "state": "sent_verified",
+            "message_id": message_id,
+            "sent_uid": None if sent_uid is None else str(sent_uid),
+            "sent_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "error": None,
+        })
+
+    def mark_failed(self, key: str, error: str) -> dict:
+        return self._transition(key, {"state": "send_failed", "error": str(error)})
+
+    def mark_unknown(self, key: str, error: str) -> dict:
+        return self._transition(key, {"state": "send_unknown", "error": str(error)})
+
+    def mark_unverified(self, key: str, error: str) -> dict:
+        return self._transition(key, {"state": "sent_unverified", "error": str(error)})
+
+    def recover_stale(self) -> list[str]:
+        """Turn leftover sending rows into send_unknown. Never auto-retries."""
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with state_lock(self.state_dir):
+            rows = self._load()
+            changed: list[str] = []
+            for key, row in rows.items():
+                if row.get("state") == "sending":
+                    row["state"] = "send_unknown"
+                    row["error"] = "stale sending row found on startup; outcome unknown"
+                    row["updated_at"] = now
+                    changed.append(key)
+            if changed:
+                self._write(rows)
+            return changed
+
+
+# --------------------------------------------------------------------------- stage 2: Sent verification
+def _close_imap(conn) -> None:
+    with contextlib.suppress(Exception):
+        conn.close()
+    with contextlib.suppress(Exception):
+        conn.logout()
+
+
+def _find_sent_uid(cfg: dict, folder: str, message_id: str) -> str | None:
+    """Search Sent for the generated Message-ID and return the UID, or None."""
+    conn = imap_connect(cfg)
+    try:
+        typ, _ = conn.select(quote_folder(folder), readonly=True)
+        if typ != "OK":
+            raise MailError(f"folder not found: {folder}")
+        typ, data = conn.uid("search", None, "HEADER", "Message-ID", _imap_string(message_id))
+        if typ != "OK" or not data or not data[0]:
+            return None
+        uids = data[0].split()
+        return uids[0].decode() if uids else None
+    finally:
+        _close_imap(conn)
+
+
+def _append_sent_copy(cfg: dict, folder: str, mime_bytes: bytes) -> tuple[str | None, bool]:
+    """Append the exact sent MIME bytes once to Sent and return (new UID, appended)."""
+    conn = imap_connect(cfg)
+    try:
+        typ, _ = conn.select(quote_folder(folder), readonly=False)
+        if typ != "OK":
+            raise MailError(f"folder not found: {folder}")
+        typ, data = conn.append(quote_folder(folder), "", None, mime_bytes)
+        if typ != "OK":
+            raise MailError(f"append to {folder} returned {typ}")
+        for item in data or []:
+            raw = item if isinstance(item, bytes) else str(item).encode()
+            match = re.search(rb"APPENDUID\s+\d+\s+(\d+)", raw)
+            if match:
+                return match.group(1).decode(), True
+        return None, True
+    finally:
+        _close_imap(conn)
+
+
+def verify_sent(cfg: dict, *, message_id: str, mime_bytes: bytes | None = None,
+                ledger: SendLedger | None = None, key: str | None = None,
+                attempts: int = DEFAULT_VERIFY_ATTEMPTS, delay: float = DEFAULT_VERIFY_DELAY) -> dict:
+    """Wait briefly for the Sent copy, append it once if missing, and report the result.
+
+    Returns status sent_verified only when the matching Sent copy is found.
+    Never resends the mail; an append failure reports sent_unverified.
+    """
+    folder = cfg.get("sent", "Sent")
+    tries = max(1, int(attempts))
+    sent_uid: str | None = None
+    last_error = "sent copy not found"
+    for attempt in range(tries):
+        try:
+            sent_uid = _find_sent_uid(cfg, folder, message_id)
+        except Exception as exc:
+            sent_uid = None
+            last_error = f"sent search failed: {type(exc).__name__}"
+        if sent_uid:
+            break
+        if attempt + 1 < tries and delay:
+            time.sleep(delay)
+    appended = False
+    if not sent_uid and mime_bytes:
+        try:
+            sent_uid, appended = _append_sent_copy(cfg, folder, mime_bytes)
+        except Exception as exc:
+            last_error = f"append failed: {type(exc).__name__}: {str(exc)[:120]}"
+        if not sent_uid:
+            with contextlib.suppress(Exception):
+                sent_uid = _find_sent_uid(cfg, folder, message_id)
+    if sent_uid:
+        if ledger is not None and key:
+            ledger.mark_sent(key, message_id=message_id, sent_uid=sent_uid)
+        return {"status": "sent_verified", "message_id": message_id, "sent_uid": sent_uid, "appended": appended}
+    if ledger is not None and key:
+        ledger.mark_unverified(key, last_error)
+    return {"status": "sent_unverified", "message_id": message_id, "sent_uid": None,
+            "appended": appended, "error": last_error}
+
+
 __all__ = [
     "AuthRequired",
     "ConfigError",
+    "DuplicateSend",
+    "HASH_VERSION",
     "LockBusy",
     "MailError",
+    "PreviewMismatch",
+    "SendBlocked",
+    "SendLedger",
     "STATE_DIR",
     "account_config",
     "config_path",
@@ -600,10 +975,12 @@ __all__ = [
     "list_messages",
     "load_accounts",
     "open_folder",
+    "preview_hash",
     "query_fingerprint",
     "read_message",
     "search_messages",
     "select_account",
     "smtp_connect",
     "state_lock",
+    "verify_sent",
 ]
