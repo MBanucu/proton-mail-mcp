@@ -111,11 +111,38 @@ uv run python -c "import server; print(server.send_email('user@example.com', 'Hi
 
 Typical agent interaction: call `list_accounts`, then `list_messages(account="personal", unread_only=True)`, `read_message(uid="1234")`, and `reply_to_message(uid="1234", body="Thanks, received.")`.
 
+## Read-only CLI (`proton_mail.py`, stage 1)
+
+A shell route to the same accounts, so agents without an MCP client can read mail without driving a browser. Stage 1 is read-only: no send, move, delete or mark. `mail_core.py` holds the shared config, connection, health and audit code; the MCP server still uses its own helpers until stage 2 moves it onto the same core.
+
+```
+python3 proton_mail.py health              # readiness checks, exit 4 when unhealthy
+python3 proton_mail.py folders             # folder list with counts
+python3 proton_mail.py list --folder INBOX --limit 10 [--unread]
+python3 proton_mail.py search "invoice" [--from bill@example.com] [--since 2026-12-01]
+python3 proton_mail.py read 1234 --folder INBOX
+```
+
+Every command takes `--json`, `--account`, `--actor` and `--state-dir`. Exit codes: 0 success, 1 error, 2 validation, 4 unhealthy.
+
+Safety rules enforced in code:
+
+- Proton and hydroxide accounts are pinned to loopback (proton 1143/1025, hydroxide 1144/1026). A host, port or TLS override in `accounts.json` is refused, not ignored.
+- `accounts.json` and its directory must be owner-only (700/600); otherwise the CLI exits 2 with `config_invalid`.
+- Health checks are read-only: config, state dir and lock, hydroxide process, TCP to both ports, IMAP login and folder list, Sent present, SMTP login with NOOP. Nothing is sent.
+- `~/.local/state/proton-mail-mcp/audit.jsonl` (mode 600, rotated at 10 MB keeping 5 files) records one metadata-only line per command: timestamp, self-reported actor, action, account, folder, uid, counts, a truncated query hash, result and duration. It never records bodies, subjects, search text or credentials; `audit()` raises if a caller passes a body or subject.
+- The state lock uses `flock`, so a process killed by Android cannot leave sends or audit writes blocked.
+
+Tests: `python3 -m pytest -q tests/` (13 tests, no live mailbox; fake connections only).
+
 ## Project structure
 
 ```
 proton-mail-mcp/
 ├── server.py            # FastMCP server: providers, IMAP/SMTP helpers, 11 tools, stdio/HTTP entrypoint
+├── mail_core.py         # shared read-only core: config, connections, health, audit, lock
+├── proton_mail.py       # read-only CLI (`proton-mail health|folders|list|search|read`)
+├── tests/test_mail_core.py
 ├── auto_login.py        # official bridge login via pexpect + TOTP, writes accounts.json
 ├── hydroxide_login.py   # hydroxide login with CAPTCHA hand-off
 ├── captcha_webview.py   # WebKitGTK window that returns Proton's human-verification token
