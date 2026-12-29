@@ -344,6 +344,18 @@ def test_verify_sent_by_key_rechecks_sent(tmp_path: Path, monkeypatch: pytest.Mo
     result = mail_core.verify_sent_by_key(cfg, "key-1", state_dir=state, attempts=1, delay=0.0)
     assert result["status"] == "sent_verified" and result["already_sent"] is True
     assert result["sent_copy_found"] is True
+    # A verified key whose Sent copy is gone must report sent_unverified, not sent_verified.
+    saved = dict(imap.messages)
+    imap.messages.clear()
+    missing = mail_core.verify_sent_by_key(cfg, "key-1", state_dir=state, attempts=1, delay=0.0)
+    assert missing["status"] == "sent_unverified" and missing["sent_uid"] is None
+    assert missing["sent_copy_found"] is False and missing["already_sent"] is True
+    assert mail_core.SendLedger(state).lookup("key-1")["state"] == "sent_unverified"
+    # When the copy is found again on a later verify, the key returns to sent_verified.
+    imap.messages.update(saved)
+    restored = mail_core.verify_sent_by_key(cfg, "key-1", state_dir=state, attempts=1, delay=0.0)
+    assert restored["status"] == "sent_verified" and restored["already_sent"] is False
+    assert mail_core.SendLedger(state).lookup("key-1")["state"] == "sent_verified"
     with pytest.raises(mail_core.MailError):
         mail_core.verify_sent_by_key(cfg, "missing", state_dir=state)
     mail_core.preview_send(cfg, *make_draft(cfg, subject="Another"), idempotency_key="key-2", state_dir=state)

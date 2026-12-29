@@ -1323,8 +1323,14 @@ def verify_sent_by_key(cfg: dict, key: str, *, state_dir: Path | None = None,
         found = False
         with contextlib.suppress(Exception):
             found = bool(_find_sent_uid(cfg, cfg.get("sent", "Sent"), message_id))
-        return {"status": "sent_verified", "message_id": message_id, "sent_uid": row.get("sent_uid"),
-                "appended": False, "already_sent": True, "sent_copy_found": found}
+        if found:
+            return {"status": "sent_verified", "message_id": message_id, "sent_uid": row.get("sent_uid"),
+                    "appended": False, "already_sent": True, "sent_copy_found": True}
+        # Report sent_verified only when the Sent copy is actually found.
+        error = "sent copy not found on recheck"
+        ledger.mark_unverified(key, error)
+        return {"status": "sent_unverified", "message_id": message_id, "sent_uid": None,
+                "appended": False, "already_sent": True, "sent_copy_found": False, "error": error}
     result = verify_sent(cfg, message_id=message_id, mime_bytes=None, ledger=ledger, key=key,
                          attempts=attempts, delay=delay)
     result["already_sent"] = False
