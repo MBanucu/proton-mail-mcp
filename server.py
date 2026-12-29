@@ -217,6 +217,13 @@ def _fetch_summaries(conn: imaplib.IMAP4, uids: list[bytes]) -> list[dict]:
 
 # --------------------------------------------------------------------------- tools
 @mcp.tool()
+def health_check(account: str | None = None) -> dict:
+    """Read-only readiness check for one account: config, state, bridge process,
+    IMAP/SMTP connect and login, and Sent folder. Sends nothing."""
+    return mail_core.health(_account(account))
+
+
+@mcp.tool()
 def list_accounts() -> list[dict]:
     """List configured mail accounts (name, email, provider)."""
     return [{"name": a.get("name") or a["email"], "email": a["email"], "provider": a.get("provider", "proton")}
@@ -257,9 +264,11 @@ def list_messages(account: str | None = None, folder: str = "INBOX", limit: int 
 
 @mcp.tool()
 def search_messages(query: str, account: str | None = None, folder: str = "INBOX", limit: int = 20,
-                    sender: str | None = None, since: str | None = None) -> list[dict]:
-    """Search messages. `query` matches subject or body text; optional `sender` (address substring)
-    and `since` (date like 2026-08-01). Set query to "" to filter by sender/since only."""
+                    sender: str | None = None, since: str | None = None,
+                    unread_only: bool = False) -> list[dict]:
+    """Search messages. `query` matches subject or body text; optional `sender` (address substring),
+    `since` (date like 2026-08-01) and `unread_only` (only unseen messages). Set query to ""
+    to filter by the other options only."""
     crit: list[str] = []
     if query:
         crit += ["OR", "SUBJECT", _qs(query), "BODY", _qs(query)]
@@ -269,6 +278,8 @@ def search_messages(query: str, account: str | None = None, folder: str = "INBOX
         from datetime import date
         d = date.fromisoformat(since)
         crit += ["SINCE", d.strftime("%d-%b-%Y")]
+    if unread_only:
+        crit.append("UNSEEN")
     if not crit:
         crit = ["ALL"]
     with _Imap(_account(account), folder) as conn:
@@ -301,6 +312,18 @@ def read_message(uid: str, account: str | None = None, folder: str = "INBOX", ma
             "body": _body_text(msg, max_chars),
         })
         return out
+
+
+@mcp.tool()
+def download_attachment(uid: str, dest_dir: str, account: str | None = None, folder: str = "INBOX",
+                        name: str | None = None, index: int | None = None,
+                        save_as: str | None = None) -> dict:
+    """Save one attachment of a message into an existing directory inside the allowed
+    attachment roots. Select it by `name` (as listed by read_message) or by 0-based
+    `index`. The file is written with mode 600 and never overwrites an existing file.
+    Returns path, name, size and sha256."""
+    return mail_core.save_attachment(_safe_account(account), uid, dest_dir=dest_dir, folder=folder,
+                                     name=name, index=index, save_as=save_as)
 
 
 # --------------------------------------------------------------------------- guarded send tools
@@ -461,12 +484,16 @@ def delete_message(uid: str, account: str | None = None, folder: str = "INBOX") 
 
 
 @mcp.tool()
-def save_draft(to: str, subject: str, body: str, account: str | None = None) -> str:
-    """Save a draft in the Drafts folder without sending."""
+def save_draft(to: str, subject: str, body: str, account: str | None = None,
+               attachments: list[str] | None = None) -> str:
+    """Save a draft in the Drafts folder without sending. Attachments are absolute
+    paths inside the allowed attachment roots."""
     acct = _account(account)
+    loaded = mail_core.load_attachments(attachments or [])
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = acct["email"], to, subject
     msg.set_content(body)
+    mail_core.attach_files(msg, loaded)
     conn = _imap_connect(acct)
     try:
         typ, _ = conn.append(_quote(_cfg(acct)["drafts"]), "(\\Draft)", None, msg.as_bytes())

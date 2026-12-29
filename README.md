@@ -1,6 +1,6 @@
 # proton-mail-mcp
 
-proton-mail-mcp is a Model Context Protocol (MCP) server by Syed Abrar Ali that lets any MCP client read, search, send and organise email across several mailboxes at once. Proton Mail does not offer IMAP/SMTP directly, so the server talks to a local bridge instead: either the official Proton Mail Bridge or the open-source third-party bridge hydroxide, which also works with free Proton plans. Gmail and any generic IMAP/SMTP provider are supported too. Alongside the server, the repository contains the helper scripts that get accounts logged into a bridge without typing into an interactive CLI, including a small WebKitGTK window that solves Proton's human-verification CAPTCHA the way Proton's own mobile app does. The result is one `accounts.json` file and one server that gives an agent eleven mail tools over every configured account.
+proton-mail-mcp is a Model Context Protocol (MCP) server by Syed Abrar Ali that lets any MCP client read, search, send and organise email across several mailboxes at once. Proton Mail does not offer IMAP/SMTP directly, so the server talks to a local bridge instead: either the official Proton Mail Bridge or the open-source third-party bridge hydroxide, which also works with free Proton plans. Gmail and any generic IMAP/SMTP provider are supported too. Alongside the server, the repository contains the helper scripts that get accounts logged into a bridge without typing into an interactive CLI, including a small WebKitGTK window that solves Proton's human-verification CAPTCHA the way Proton's own mobile app does. The result is one `accounts.json` file and one server that gives an agent fourteen mail tools over every configured account.
 
 ## Where it is used
 
@@ -22,7 +22,7 @@ In Abrar's setup this server is the single mail connector for his agentic tools.
 
   An optional `login` field is the IMAP/SMTP username when it differs from the From address (custom-domain aliases).
 - IMAP access goes through a small `_Imap` context manager that selects a folder (read-only unless a tool must change flags) and always logs out. Message lists fetch only `FLAGS` and the From/To/Subject/Date headers for the last N UIDs; `read_message` fetches the full RFC822 body, prefers the `text/plain` part and falls back to HTML stripped to text, truncating at `max_chars`.
-- Tools: `list_accounts`, `list_folders` (with message/unread counts), `list_messages`, `search_messages` (IMAP `SUBJECT OR BODY`, plus `FROM` and `SINCE` filters), `read_message`, `send_email_safe` and `reply_safe` (guarded send: dry-run preview hash, confirm hash and idempotency key, via `mail_core`), `verify_sent` (recheck the Sent copy by idempotency key), `mark_message` (seen/flagged), `move_message` (IMAP `MOVE`, falling back to copy + delete + expunge), `delete_message` (move to the provider's Trash), `save_draft` (IMAP `APPEND` with the `\Draft` flag). The old unguarded `send_email` and `reply_to_message` tools are removed.
+- Tools: `list_accounts`, `health_check` (read-only readiness report from `mail_core.health`), `list_folders` (with message/unread counts), `list_messages`, `search_messages` (IMAP `SUBJECT OR BODY`, plus `FROM`, `SINCE` and `unread_only` filters), `read_message`, `download_attachment` (save one attachment to a directory inside the allowed roots, mode 600, no overwrite), `send_email_safe` and `reply_safe` (guarded send: dry-run preview hash, confirm hash and idempotency key, via `mail_core`), `verify_sent` (recheck the Sent copy by idempotency key), `mark_message` (seen/flagged), `move_message` (IMAP `MOVE`, falling back to copy + delete + expunge), `delete_message` (move to the provider's Trash), `save_draft` (IMAP `APPEND` with the `\Draft` flag; accepts attachment paths inside the allowed roots). The old unguarded `send_email` and `reply_to_message` tools are removed.
 - Transports: `python server.py` speaks stdio. `python server.py --http [--host] [--port]` serves streamable HTTP at `/mcp` behind a Starlette middleware that requires `Authorization: Bearer $MCP_TOKEN`; `MCP_NOAUTH=1` disables the check for setups where the secret is in an unguessable URL path. DNS-rebinding protection is turned off because the public hostname is supplied by a proxy in front of the server.
 
 ### Login helpers
@@ -119,8 +119,9 @@ A shell route to the same accounts, so agents without an MCP client can read and
 python3 proton_mail.py health              # readiness checks, exit 4 when unhealthy
 python3 proton_mail.py folders             # folder list with counts
 python3 proton_mail.py list --folder INBOX --limit 10 [--unread]
-python3 proton_mail.py search "invoice" [--from bill@example.com] [--since 2026-12-01]
+python3 proton_mail.py search "invoice" [--from bill@example.com] [--since 2026-12-01] [--unread]
 python3 proton_mail.py read 1234 --folder INBOX
+python3 proton_mail.py attachment 1234 --name report.pdf --dest /abs/allowed/dir
 
 # guarded send: dry-run first, show the preview hash for approval, then confirm
 python3 proton_mail.py send --to jobs@example.com --subject "Application" --body-file body.txt \
@@ -144,9 +145,9 @@ Safety rules enforced in code:
 - Show the preview to the human for approval before `--confirm`. The tool cannot prove approval; the preview hash, idempotency key and one named sender are the control.
 - SMTP pre-DATA failures record `send_failed`; a timeout or disconnect after message data begins records `send_unknown`. Neither retries automatically.
 - After SMTP acceptance the tool waits briefly for the Sent copy, appends the exact MIME bytes once if the bridge did not save one, and reports `sent_verified` only when the Sent copy is found. Otherwise the result is `sent_unverified` and the key stays blocked.
-- Attachments must be absolute paths inside the allowed roots (`~/workspace/job-applications`, `~/workspace/agent-human-chat-environment-agents/freebuff-26`, `.../freebuff-27`, `~/workspace/designs`; override with `PROTON_MAIL_ATTACHMENT_ROOTS`). Symlink escapes, secret-looking files (`.env`, `accounts.json`, keys, tokens) and files over the 10 MB total cap (override with `PROTON_MAIL_MAX_ATTACHMENT_BYTES`) are refused.
+- Attachments must be absolute paths inside the allowed roots (`~/workspace/job-applications`, `~/workspace/agent-human-chat-environment-agents/freebuff-26`, `.../freebuff-27`, `~/workspace/designs`; override with `PROTON_MAIL_ATTACHMENT_ROOTS`). Symlink escapes, secret-looking files (`.env`, `accounts.json`, keys, tokens) and files over the 10 MB total cap (override with `PROTON_MAIL_MAX_ATTACHMENT_BYTES`) are refused. The same roots and name checks apply to `download_attachment` and the CLI `attachment` command: the destination must be an existing directory inside a root, the file name must not contain a path, and an existing file is never overwritten.
 
-Tests: `python3 -m pytest -q tests/` (75 tests, no live mailbox; fake connections only).
+Tests: `python3 -m pytest -q tests/` (93 tests, no live mailbox; fake connections only).
 
 ## Project structure
 
@@ -154,10 +155,11 @@ Tests: `python3 -m pytest -q tests/` (75 tests, no live mailbox; fake connection
 proton-mail-mcp/
 ├── server.py            # FastMCP server: providers, IMAP helpers, read tools, guarded send tools, stdio/HTTP entrypoint
 ├── mail_core.py         # shared core: config, connections, send safeguards, health, audit, lock
-├── proton_mail.py       # CLI (`proton-mail health|folders|list|search|read|send|reply|verify`)
+├── proton_mail.py       # CLI (`proton-mail health|folders|list|search|read|attachment|send|reply|verify`)
 ├── tests/test_mail_core.py
 ├── tests/test_send_safeguards.py
 ├── tests/test_send_cli.py
+├── tests/test_followups.py
 ├── auto_login.py        # official bridge login via pexpect + TOTP, writes accounts.json
 ├── hydroxide_login.py   # hydroxide login with CAPTCHA hand-off
 ├── captcha_webview.py   # WebKitGTK window that returns Proton's human-verification token
@@ -175,7 +177,7 @@ proton-mail-mcp/
 - Bridge passwords rotate when an account re-authenticates, so `accounts.json` must be rewritten (re-run the login script); the server re-reads the file on every call so no restart is needed.
 - All bridge traffic is plain or self-signed TLS on loopback; do not expose the bridge ports. Only the MCP HTTP port is meant to be proxied, and only with a token.
 - `search_messages` relies on server-side IMAP `SEARCH`; results and body matching depend on the bridge's search implementation. List and search are capped at 200 messages per call.
-- `read_message` lists attachment names only; there is no download tool yet. Sending accepts attachments from the allowed roots.
+- `read_message` lists attachment names only; `download_attachment` (MCP) and `attachment` (CLI) save one attachment by name or index into an allowed root, and never overwrite an existing file. Sending and `save_draft` accept attachments from the allowed roots.
 - `reply_safe` quotes nothing from the original; the reply body must be complete.
 - MCP callers must use the guarded tools: the old `send_email` and `reply_to_message` names are gone, so any agent whitelist that listed them must switch to `send_email_safe`, `reply_safe` and `verify_sent`.
 - `set_relay.sh` and the Postfix relay are specific to a self-hosted mailbox and require sudo; they are optional.
