@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ import mail_core
 
 
 def _actor(args: argparse.Namespace) -> str:
-    return args.actor or "freebuff-26"
+    return args.actor or os.environ.get("PROTON_MAIL_ACTOR") or "unknown"
 
 
 def _emit(args: argparse.Namespace, payload, text: str) -> None:
@@ -48,7 +49,9 @@ def _record(args: argparse.Namespace, action: str, result: str, started: float, 
 def _fail(args, action: str, started: float, exc: Exception) -> int:
     code = getattr(exc, "code", "error")
     message = str(exc)
-    _record(args, action, "fail", started, error_code=code, error=str(message)[:200])
+    # Only the error code goes into the audit log: an exception message can carry
+    # a subject, a search string or other private content.
+    _record(args, action, "fail", started, error_code=code)
     if args.json:
         print(json.dumps({"ok": False, "error_code": code, "error": message}, indent=2, sort_keys=True))
     else:

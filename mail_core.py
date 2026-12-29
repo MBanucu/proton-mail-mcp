@@ -34,7 +34,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterator
 
-CONFIG_PATH = Path(os.environ.get("PROTON_MCP_CONFIG", "~/.config/proton-mail-mcp/accounts.json")).expanduser()
+DEFAULT_CONFIG_PATH = "~/.config/proton-mail-mcp/accounts.json"
+CONFIG_PATH = Path(os.environ.get("PROTON_MCP_CONFIG", DEFAULT_CONFIG_PATH)).expanduser()
 STATE_DIR = Path(os.environ.get("PROTON_MAIL_STATE_DIR", "~/.local/state/proton-mail-mcp")).expanduser()
 BRIDGE_CERT = Path(os.environ.get("PROTON_MAIL_BRIDGE_CERT", "~/.config/protonmail/bridge-v3/cert.pem")).expanduser()
 
@@ -101,7 +102,8 @@ PROVIDERS: dict[str, dict[str, Any]] = {
 
 LOOPBACK_PROVIDERS = {"proton", "hydroxide"}
 # Keys an account entry may not override for a loopback provider.
-PINNED_KEYS = {"imap_host", "imap_port", "smtp_host", "smtp_port", "imap_ssl", "smtp_ssl"}
+PINNED_KEYS = {"imap_host", "imap_port", "smtp_host", "smtp_port", "imap_ssl", "smtp_ssl",
+               "imap_starttls", "smtp_starttls"}
 
 
 class MailError(Exception):
@@ -135,8 +137,13 @@ def _require_owner_only(path: Path, want_dir: bool) -> None:
         raise ConfigError(f"{path} is not a directory")
 
 
-def load_accounts(config_path: Path | None = None) -> list[dict]:
-    path = (config_path or CONFIG_PATH).expanduser()
+def config_path() -> Path:
+    """Resolve the account file at call time, so tests and callers can set PROTON_MCP_CONFIG after import."""
+    return Path(os.environ.get("PROTON_MCP_CONFIG", str(CONFIG_PATH))).expanduser()
+
+
+def load_accounts(config_path_: Path | None = None) -> list[dict]:
+    path = (config_path_ or config_path()).expanduser()
     if not path.exists():
         raise ConfigError(f"no accounts configured: {path} is missing")
     _require_owner_only(path.parent, want_dir=True)
@@ -148,8 +155,8 @@ def load_accounts(config_path: Path | None = None) -> list[dict]:
     return accounts
 
 
-def select_account(name: str | None = None, config_path: Path | None = None) -> dict:
-    accounts = load_accounts(config_path)
+def select_account(name: str | None = None, config_path_: Path | None = None) -> dict:
+    accounts = load_accounts(config_path_)
     if not name:
         return accounts[0]
     for account in accounts:
@@ -584,6 +591,7 @@ __all__ = [
     "MailError",
     "STATE_DIR",
     "account_config",
+    "config_path",
     "account_summary",
     "audit",
     "health",

@@ -53,11 +53,52 @@ def test_account_config_uses_loopback_preset(tmp_path: Path) -> None:
     assert cfg["sent"] == "Sent"
 
 
-@pytest.mark.parametrize("override", [{"imap_host": "mail.example.com"}, {"smtp_port": 25}, {"imap_ssl": True}])
+@pytest.mark.parametrize("override", [
+    {"imap_host": "mail.example.com"},
+    {"smtp_port": 25},
+    {"imap_ssl": True},
+    {"smtp_ssl": True},
+    {"imap_starttls": True},
+    {"smtp_starttls": True},
+])
 def test_loopback_account_cannot_be_repointed(tmp_path: Path, override: dict) -> None:
     path = write_account(tmp_path, **override)
     with pytest.raises(mail_core.ConfigError):
         mail_core.account_config(mail_core.select_account(None, path))
+
+
+def test_config_path_is_resolved_at_call_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = write_account(tmp_path, email="late@example.org")
+    monkeypatch.setenv("PROTON_MCP_CONFIG", str(path))
+    account = mail_core.select_account(None)
+    assert account["email"] == "late@example.org"
+    assert mail_core.account_config(account)["address"] == "late@example.org"
+
+
+def test_actor_defaults_to_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = write_account(tmp_path)
+    monkeypatch.setenv("PROTON_MCP_CONFIG", str(path))
+    monkeypatch.delenv("PROTON_MAIL_ACTOR", raising=False)
+    monkeypatch.setattr(mail_core, "list_folders", lambda cfg: [])
+    state = tmp_path / "state"
+    assert proton_mail.main(["--json", "--state-dir", str(state), "folders"]) == 0
+    assert json.loads((state / "audit.jsonl").read_text().strip())["actor"] == "unknown"
+
+
+def test_fail_record_holds_only_the_error_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = write_account(tmp_path)
+    monkeypatch.setenv("PROTON_MCP_CONFIG", str(path))
+
+    def boom(cfg):
+        raise mail_core.MailError("subject: Confidential Offer")
+
+    monkeypatch.setattr(mail_core, "list_folders", boom)
+    state = tmp_path / "state"
+    assert proton_mail.main(["--json", "--state-dir", str(state), "folders"]) == 1
+    text = (state / "audit.jsonl").read_text()
+    record = json.loads(text.strip())
+    assert record["error_code"] == "mail_error"
+    assert "Confidential" not in text
 
 
 def test_audit_refuses_body_and_subject(tmp_path: Path) -> None:
