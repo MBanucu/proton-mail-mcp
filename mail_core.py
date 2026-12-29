@@ -22,6 +22,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import mimetypes
 import os
 import re
 import socket
@@ -488,7 +489,8 @@ def list_messages(cfg: dict, folder: str = "INBOX", limit: int = 20, unread_only
 
 
 def search_messages(cfg: dict, query: str = "", *, folder: str = "INBOX", limit: int = 20,
-                    sender: str | None = None, since: str | None = None) -> list[dict]:
+                    sender: str | None = None, since: str | None = None,
+                    unread_only: bool = False) -> list[dict]:
     criteria: list[str] = []
     if query:
         criteria += ["OR", "SUBJECT", _imap_string(query), "BODY", _imap_string(query)]
@@ -496,6 +498,8 @@ def search_messages(cfg: dict, query: str = "", *, folder: str = "INBOX", limit:
         criteria += ["FROM", _imap_string(sender)]
     if since:
         criteria += ["SINCE", date.fromisoformat(since).strftime("%d-%b-%Y")]
+    if unread_only:
+        criteria.append("UNSEEN")
     if not criteria:
         criteria = ["ALL"]
     with open_folder(cfg, folder) as conn:
@@ -1066,6 +1070,77 @@ def attachment_metadata(loaded: list[dict] | None) -> list[dict]:
     return [{"name": item["name"], "size": item["size"], "sha256": item["sha256"]} for item in (loaded or [])]
 
 
+def save_attachment(cfg: dict, uid: str, *, dest_dir: str, folder: str = "INBOX",
+                    name: str | None = None, index: int | None = None,
+                    save_as: str | None = None, roots=None,
+                    max_total_bytes: int | None = None) -> dict:
+    """Save one message attachment into a directory inside the allowed roots.
+
+    Select the attachment by its file `name` or by 0-based `index`. The target
+    directory must already exist inside an allowed root; the saved file uses
+    mode 600 and never overwrites an existing file. Returns path/name/size/sha256.
+    """
+    if (name is None) == (index is None):
+        raise SendValidationError("give exactly one of attachment name or index")
+    root_paths = [Path(os.path.realpath(Path(root).expanduser())) for root in (roots or default_attachment_roots())]
+    roots_existing = [root for root in root_paths if root.is_dir()]
+    dest = Path(str(dest_dir)).expanduser()
+    if not dest.is_absolute():
+        raise SendValidationError("attachment destination must be absolute")
+    resolved_dest = Path(os.path.realpath(dest))
+    if not resolved_dest.is_dir():
+        raise SendValidationError(f"attachment destination is not a directory: {dest.name}")
+    if not any(resolved_dest == root or root in resolved_dest.parents for root in roots_existing):
+        raise SendValidationError(f"attachment destination is outside the allowed roots: {dest.name}")
+    with open_folder(cfg, folder) as conn:
+        typ, data = conn.uid("fetch", uid, "(FLAGS BODY.PEEK[])")
+        if typ != "OK" or not data or not isinstance(data[0], tuple):
+            raise MailError(f"message uid {uid} not found in {folder}")
+        message = message_from_bytes(data[0][1])
+        parts = [part for part in message.walk() if part.get_filename()]
+        if not parts:
+            raise MailError(f"message uid {uid} has no attachments")
+        if name is not None:
+            matches = [part for part in parts if _header(part.get_filename()) == name]
+            if not matches:
+                raise MailError(f"attachment '{name}' not found in message uid {uid}")
+            part = matches[0]
+        else:
+            if index < 0 or index >= len(parts):
+                raise SendValidationError(f"attachment index {index} is out of range")
+            part = parts[index]
+        original_name = _header(part.get_filename()) or f"attachment-{index}"
+        payload = part.get_payload(decode=True) or b""
+    filename = save_as or original_name
+    if filename != Path(filename).name or filename in {".", ".."}:
+        raise SendValidationError("attachment file name must not contain a path")
+    if _is_secret_like(filename):
+        raise SendValidationError(f"attachment looks like a secret file and is refused: {filename}")
+    cap = ATTACHMENT_MAX_TOTAL_BYTES if max_total_bytes is None else int(max_total_bytes)
+    if len(payload) > cap:
+        raise SendValidationError("attachment exceeds the size cap")
+    target = resolved_dest / filename
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise SendValidationError(f"destination file already exists: {filename}") from exc
+    except OSError as exc:
+        raise SendValidationError(f"cannot create attachment file {filename}: {type(exc).__name__}") from exc
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(payload)
+    except Exception:
+        with contextlib.suppress(OSError):
+            target.unlink()
+        raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return {"uid": uid, "folder": folder, "path": str(target), "name": filename,
+            "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+
 # --------------------------------------------------------------------------- stage 2: compose draft
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -1153,10 +1228,19 @@ def compose_reply(cfg: dict, uid: str, *, body: str, folder: str = "INBOX", repl
                          references=refs, roots=roots, max_total_bytes=max_total_bytes)
 
 
+def attach_files(msg: EmailMessage, loaded: list[dict] | None) -> None:
+    """Add loaded attachments to an EmailMessage (shared by drafts and sends)."""
+    for item in loaded or []:
+        ctype, encoding = mimetypes.guess_type(item["name"])
+        if ctype is None or encoding is not None:
+            ctype = "application/octet-stream"
+        maintype, _, subtype = ctype.partition("/")
+        msg.add_attachment(item["bytes"], maintype=maintype, subtype=subtype or "octet-stream",
+                           filename=item["name"])
+
+
 def build_mime(draft: dict, loaded: list[dict] | None, *, message_id: str, date: str) -> bytes:
     """Build the exact MIME bytes for sending and for the Sent copy append."""
-    import mimetypes
-
     msg = EmailMessage()
     msg["From"] = draft["from"]
     if draft.get("to"):
@@ -1173,13 +1257,7 @@ def build_mime(draft: dict, loaded: list[dict] | None, *, message_id: str, date:
     msg["Date"] = date
     msg["Message-ID"] = message_id
     msg.set_content(draft.get("body") or "")
-    for item in loaded or []:
-        ctype, encoding = mimetypes.guess_type(item["name"])
-        if ctype is None or encoding is not None:
-            ctype = "application/octet-stream"
-        maintype, _, subtype = ctype.partition("/")
-        msg.add_attachment(item["bytes"], maintype=maintype, subtype=subtype or "octet-stream",
-                           filename=item["name"])
+    attach_files(msg, loaded)
     return msg.as_bytes(policy=policy.SMTP)
 
 

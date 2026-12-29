@@ -2,10 +2,10 @@
 """proton-mail: Proton Mail CLI over the local hydroxide bridge.
 
 Read commands never change mail: they read folders, list and search messages,
-read one message, and run health checks. Stage 2 adds guarded `send`, `reply`
-and `verify`: every send needs a dry-run preview hash, an idempotency key and a
-matching `--confirm HASH`; `verify` rechecks the Sent copy. Every command
-appends a metadata-only audit record.
+read one message, run health checks and save an attachment from a message.
+Stage 2 adds guarded `send`, `reply` and `verify`: every send needs a dry-run
+preview hash, an idempotency key and a matching `--confirm HASH`; `verify`
+rechecks the Sent copy. Every command appends a metadata-only audit record.
 
 Exit codes: 0 success, 1 error, 2 validation, 3 already sent/duplicate,
 4 unhealthy, 5 sent but Sent copy not verified, 6 send outcome unknown.
@@ -125,14 +125,15 @@ def cmd_search(args) -> int:
     try:
         cfg = _account(args)
         messages = mail_core.search_messages(cfg, args.query, folder=args.folder, limit=args.limit,
-                                             sender=args.sender, since=args.since)
+                                             sender=args.sender, since=args.since,
+                                             unread_only=args.unread)
     except Exception as exc:
         return _fail(args, "search", started, exc)
     _emit(args, {"ok": True, "folder": args.folder, "messages": messages},
           _format_messages(messages))
     _record(args, "search", "ok", started, account=cfg["address"], folder=args.folder,
             count=len(messages), query_hash=mail_core.query_fingerprint(args.query or ""),
-            sender=bool(args.sender), since=args.since)
+            sender=bool(args.sender), since=args.since, unread_only=args.unread)
     return 0
 
 
@@ -154,6 +155,22 @@ def cmd_read(args) -> int:
             print("\nAttachments: " + ", ".join(message["attachments"]))
     _record(args, "read", "ok", started, account=cfg["address"], folder=args.folder,
             uid=args.uid, attachments=len(message["attachments"]))
+    return 0
+
+
+def cmd_attachment(args) -> int:
+    started = time.monotonic()
+    try:
+        cfg = _account(args)
+        saved = mail_core.save_attachment(cfg, args.uid, dest_dir=args.dest, folder=args.folder,
+                                          name=args.name, index=args.index, save_as=args.save_as)
+    except Exception as exc:
+        return _fail(args, "attachment", started, exc)
+    text = (f"saved: {saved['path']}\nname: {saved['name']}\n"
+            f"size: {saved['size']} bytes\nsha256: {saved['sha256']}")
+    _emit(args, {"ok": True, **saved}, text)
+    _record(args, "attachment", "ok", started, account=cfg["address"], folder=args.folder,
+            uid=args.uid, name=saved["name"], size=saved["size"], sha256=saved["sha256"])
     return 0
 
 
@@ -333,6 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
     searching.add_argument("--limit", type=int, default=20)
     searching.add_argument("--from", dest="sender", help="sender address substring")
     searching.add_argument("--since", help="YYYY-MM-DD")
+    searching.add_argument("--unread", action="store_true")
     searching.set_defaults(func=cmd_search)
 
     reading = sub.add_parser("read", help="read one message by UID")
@@ -340,6 +358,16 @@ def build_parser() -> argparse.ArgumentParser:
     reading.add_argument("--folder", default="INBOX")
     reading.add_argument("--max-chars", dest="max_chars", type=int, default=20000)
     reading.set_defaults(func=cmd_read)
+
+    saving = sub.add_parser("attachment", help="save one message attachment to an allowed directory")
+    saving.add_argument("uid")
+    saving.add_argument("--folder", default="INBOX")
+    selection = saving.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--name", help="attachment file name as listed by read")
+    selection.add_argument("--index", type=int, help="0-based attachment index")
+    saving.add_argument("--dest", required=True, help="existing directory inside the allowed roots")
+    saving.add_argument("--save-as", dest="save_as", help="file name to use instead of the attachment name")
+    saving.set_defaults(func=cmd_attachment)
 
     sending = sub.add_parser("send", help="preview or send a new message")
     sending.add_argument("--to", action="append", required=True, help="recipient address; repeatable")
