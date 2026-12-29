@@ -275,7 +275,8 @@ def test_ledger_is_owner_only_and_stores_no_body(tmp_path: Path) -> None:
 class FakeSentIMAP:
     """Just enough of imaplib.IMAP4 for verify_sent: Sent folder, search by Message-ID, append."""
 
-    def __init__(self, sent: list[bytes] | None = None, *, appear_after: int | None = None, append_fails: bool = False) -> None:
+    def __init__(self, sent: list[bytes] | None = None, *, appear_after: int | None = None,
+                 append_fails: bool = False, append_uid: bool = True) -> None:
         self.messages: dict[str, bytes] = {}
         self.next_uid = 1
         for raw in sent or []:
@@ -285,6 +286,7 @@ class FakeSentIMAP:
         self.searches = 0
         self.appends: list[dict] = []
         self.append_fails = append_fails
+        self.append_uid = append_uid
         self.selected: str | None = None
 
     def _match_message_id(self, raw: bytes, wanted: str) -> bool:
@@ -335,6 +337,8 @@ class FakeSentIMAP:
         self.next_uid += 1
         self.messages[uid] = raw
         self.appends.append({"mailbox": mailbox, "raw": raw})
+        if not self.append_uid:
+            return "OK", [b""]
         return "OK", [f"[APPENDUID 1 {uid}]".encode()]
 
     def close(self):
@@ -447,3 +451,16 @@ def test_verify_sent_marks_the_ledger_row_unverified_on_missing_copy(tmp_path: P
     assert ledger.lookup("key-1")["state"] == "sent_unverified"
     with pytest.raises(mail_core.SendBlocked):
         ledger.begin_send("key-1", digest)
+
+
+def test_verify_sent_reports_append_without_appenduid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    message_id = "<sent-7@mail>"
+    raw = mime_bytes(message_id)
+    # The server accepts the append but does not return APPENDUID; the copy is found by re-search.
+    fake = FakeSentIMAP(append_uid=False)
+    monkeypatch.setattr(mail_core, "imap_connect", lambda cfg: fake)
+    result = mail_core.verify_sent(make_cfg(), message_id=message_id, mime_bytes=raw, attempts=1, delay=0.0)
+    assert result["status"] == "sent_verified"
+    assert result["sent_uid"] == "1"
+    assert result["appended"] is True
+    assert len(fake.appends) == 1

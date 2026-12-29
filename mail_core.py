@@ -893,8 +893,8 @@ def _find_sent_uid(cfg: dict, folder: str, message_id: str) -> str | None:
         _close_imap(conn)
 
 
-def _append_sent_copy(cfg: dict, folder: str, mime_bytes: bytes) -> str | None:
-    """Append the exact sent MIME bytes once to Sent and return the new UID."""
+def _append_sent_copy(cfg: dict, folder: str, mime_bytes: bytes) -> tuple[str | None, bool]:
+    """Append the exact sent MIME bytes once to Sent and return (new UID, appended)."""
     conn = imap_connect(cfg)
     try:
         typ, _ = conn.select(quote_folder(folder), readonly=False)
@@ -907,8 +907,8 @@ def _append_sent_copy(cfg: dict, folder: str, mime_bytes: bytes) -> str | None:
             raw = item if isinstance(item, bytes) else str(item).encode()
             match = re.search(rb"APPENDUID\s+\d+\s+(\d+)", raw)
             if match:
-                return match.group(1).decode()
-        return None
+                return match.group(1).decode(), True
+        return None, True
     finally:
         _close_imap(conn)
 
@@ -938,8 +938,7 @@ def verify_sent(cfg: dict, *, message_id: str, mime_bytes: bytes | None = None,
     appended = False
     if not sent_uid and mime_bytes:
         try:
-            sent_uid = _append_sent_copy(cfg, folder, mime_bytes)
-            appended = sent_uid is not None
+            sent_uid, appended = _append_sent_copy(cfg, folder, mime_bytes)
         except Exception as exc:
             last_error = f"append failed: {type(exc).__name__}: {str(exc)[:120]}"
         if not sent_uid:
@@ -952,7 +951,7 @@ def verify_sent(cfg: dict, *, message_id: str, mime_bytes: bytes | None = None,
     if ledger is not None and key:
         ledger.mark_unverified(key, last_error)
     return {"status": "sent_unverified", "message_id": message_id, "sent_uid": None,
-            "appended": False, "error": last_error}
+            "appended": appended, "error": last_error}
 
 
 __all__ = [
