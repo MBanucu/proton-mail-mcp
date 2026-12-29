@@ -1,9 +1,10 @@
 """Shared, read-only mail core for the proton-mail CLI and the MCP server.
 
 Stage 1 of issue #1: read-only folder/message access, health checks and a
-metadata-only audit log. Stage 2 safeguards: versioned preview hash, the
-idempotency send ledger and Sent-copy verification. Nothing in this module
-stores message bodies; the send path itself is wired in a later change.
+metadata-only audit log. Stage 2: versioned preview hash, the idempotency send
+ledger, Sent-copy verification, attachment checks and the guarded send flow
+used by the CLI and the MCP server. Nothing in this module stores message
+bodies.
 
 Safety rules from the design (Revision 4):
 - Proton and hydroxide accounts are pinned to loopback; host/port overrides in
@@ -29,9 +30,10 @@ import stat
 import subprocess
 import time
 from datetime import date, datetime, timedelta, timezone
-from email import message_from_bytes
+from email import message_from_bytes, policy
 from email.header import decode_header, make_header
-from email.utils import parsedate_to_datetime
+from email.message import EmailMessage
+from email.utils import formatdate, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -145,6 +147,24 @@ class SendBlocked(MailError):
     """The key is not in a sendable state, or the identical-content guard refused it."""
 
     code = "send_blocked"
+
+
+class SendFailed(MailError):
+    """A definite pre-DATA SMTP failure; the key is recorded as send_failed."""
+
+    code = "send_failed"
+
+
+class SendOutcomeUnknown(MailError):
+    """A failure after message data began; the key is recorded as send_unknown."""
+
+    code = "send_unknown"
+
+
+class SendValidationError(MailError, ValueError):
+    """Caller input is invalid (addresses, attachments, body file, confirm hash)."""
+
+    code = "validation_error"
 
 
 # --------------------------------------------------------------------------- config
@@ -502,6 +522,7 @@ def read_message(cfg: dict, uid: str, folder: str = "INBOX", max_chars: int = 20
         out.update({
             "cc": _header(message.get("Cc")),
             "reply_to": _header(message.get("Reply-To")),
+            "references": _header(message.get("References")),
             "message_id": message.get("Message-ID", ""),
             "attachments": [_header(part.get_filename()) for part in message.walk() if part.get_filename()],
             "body": _body_text(message, max_chars),
@@ -794,7 +815,8 @@ class SendLedger:
             return other_key
         return None
 
-    def begin_send(self, key: str, preview_hash: str) -> dict:
+    def begin_send(self, key: str, preview_hash: str, *, approval_ref: str | None = None,
+                   message_id: str | None = None, date: str | None = None) -> dict:
         """Move a previewed row with the matching hash to sending, before SMTP opens."""
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with state_lock(self.state_dir):
@@ -817,6 +839,12 @@ class SendLedger:
                 )
             row["state"] = "sending"
             row["updated_at"] = now
+            if approval_ref:
+                row["approval_ref"] = str(approval_ref)
+            if message_id:
+                row["message_id"] = message_id
+            if date:
+                row["date"] = date
             rows[key] = row
             self._write(rows)
             return dict(row)
@@ -954,7 +982,357 @@ def verify_sent(cfg: dict, *, message_id: str, mime_bytes: bytes | None = None,
             "appended": appended, "error": last_error}
 
 
+# --------------------------------------------------------------------------- stage 2: attachments
+ATTACHMENT_MAX_TOTAL_BYTES = int(os.environ.get("PROTON_MAIL_MAX_ATTACHMENT_BYTES", str(10 * 1024 * 1024)))
+ATTACHMENT_ROOTS_ENV = "PROTON_MAIL_ATTACHMENT_ROOTS"
+SECRET_NAME_PATTERNS = (
+    re.compile(r"^\.env(\..*)?$"),
+    re.compile(r"\.env$"),
+    re.compile(r"(^|/)(accounts\.json|proton\.env|http\.env|token)$"),
+    re.compile(r"^id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$"),
+    re.compile(r"\.(pem|key|p12|pfx)$", re.IGNORECASE),
+    re.compile(r"(^|[._-])token([._-]|$)", re.IGNORECASE),
+    re.compile(r"(^|[._-])secret([._-]|$)", re.IGNORECASE),
+)
+
+
+def default_attachment_roots() -> list[Path]:
+    """Allowed attachment roots. Override with PROTON_MAIL_ATTACHMENT_ROOTS (colon-separated)."""
+    env = os.environ.get(ATTACHMENT_ROOTS_ENV)
+    if env:
+        return [Path(part).expanduser() for part in env.split(":") if part.strip()]
+    home = Path.home()
+    agents = home / "workspace" / "agent-human-chat-environment-agents"
+    return [
+        home / "workspace" / "job-applications",
+        agents / "freebuff-26",
+        agents / "freebuff-27",
+        home / "workspace" / "designs",
+    ]
+
+
+def _is_secret_like(name: str) -> bool:
+    return any(pattern.search(name) for pattern in SECRET_NAME_PATTERNS)
+
+
+def load_attachments(paths, *, roots=None, max_total_bytes: int | None = None) -> list[dict]:
+    """Read, hash and keep attachment bytes from allowed roots, once per file.
+
+    Each path must be absolute, resolve inside a configured root without a
+    symlink escape, be a regular non-secret file, and fit the total size cap.
+    Returns dicts with name/size/sha256/bytes; never log the bytes.
+    """
+    if not paths:
+        return []
+    root_paths = [Path(os.path.realpath(Path(root).expanduser())) for root in (roots or default_attachment_roots())]
+    roots_existing = [root for root in root_paths if root.is_dir()]
+    cap = ATTACHMENT_MAX_TOTAL_BYTES if max_total_bytes is None else int(max_total_bytes)
+    loaded: list[dict] = []
+    total = 0
+    for raw_path in paths:
+        candidate = Path(str(raw_path)).expanduser()
+        if not candidate.is_absolute():
+            raise SendValidationError(f"attachment path must be absolute: {candidate.name}")
+        resolved = Path(os.path.realpath(candidate))
+        if not any(resolved == root or root in resolved.parents for root in roots_existing):
+            raise SendValidationError(f"attachment is outside the allowed roots: {resolved.name}")
+        if _is_secret_like(resolved.name):
+            raise SendValidationError(f"attachment looks like a secret file and is refused: {resolved.name}")
+        try:
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise SendValidationError(f"cannot open attachment {resolved.name}: {type(exc).__name__}") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise SendValidationError(f"attachment is not a regular file: {resolved.name}")
+            if info.st_size > cap or total + info.st_size > cap:
+                raise SendValidationError("attachments exceed the total size cap")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                data = handle.read(cap - total + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if total + len(data) > cap:
+            raise SendValidationError("attachments exceed the total size cap")
+        total += len(data)
+        loaded.append({"name": resolved.name, "size": len(data),
+                       "sha256": hashlib.sha256(data).hexdigest(), "bytes": data})
+    return loaded
+
+
+def attachment_metadata(loaded: list[dict] | None) -> list[dict]:
+    return [{"name": item["name"], "size": item["size"], "sha256": item["sha256"]} for item in (loaded or [])]
+
+
+# --------------------------------------------------------------------------- stage 2: compose draft
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def parse_addresses(value) -> list[str]:
+    """Parse comma/semicolon separated addresses or lists of them into plain addresses."""
+    if value is None:
+        return []
+    parts: list[str] = []
+    items = [value] if isinstance(value, str) else list(value)
+    for item in items:
+        parts.extend(re.split(r"[,;]", str(item)))
+    out: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        _, addr = parseaddr(part)
+        addr = (addr or part).strip().lower()
+        if not EMAIL_RE.match(addr):
+            raise SendValidationError("invalid recipient address")
+        out.append(addr)
+    return out
+
+
+def subject_fingerprint(subject: str) -> str:
+    """Hash subjects for the audit log; the subject text itself is never logged."""
+    return hashlib.sha256(str(subject or "").encode("utf-8")).hexdigest()[:32]
+
+
+def compose_draft(cfg: dict, *, to, cc=None, bcc=None, subject: str, body: str,
+                  attachments=None, reply_to=None, in_reply_to=None, references=None,
+                  roots=None, max_total_bytes: int | None = None) -> tuple[dict, list[dict]]:
+    """Build the hashable draft and load its attachments."""
+    to_list = parse_addresses(to)
+    cc_list = parse_addresses(cc)
+    bcc_list = parse_addresses(bcc)
+    if not (to_list or cc_list or bcc_list):
+        raise SendValidationError("at least one recipient is required")
+    loaded = load_attachments(attachments or [], roots=roots, max_total_bytes=max_total_bytes)
+    refs = references
+    if isinstance(refs, str):
+        refs = refs.split()
+    draft = {
+        "account": cfg.get("name") or cfg["address"],
+        "from": cfg["address"],
+        "to": to_list,
+        "cc": cc_list,
+        "bcc": bcc_list,
+        "reply_to": reply_to or None,
+        "in_reply_to": in_reply_to or None,
+        "references": list(refs or []),
+        "subject": subject,
+        "body": body,
+        "attachments": attachment_metadata(loaded),
+    }
+    return draft, loaded
+
+
+def compose_reply(cfg: dict, uid: str, *, body: str, folder: str = "INBOX", reply_all: bool = False,
+                  attachments=None, roots=None,
+                  max_total_bytes: int | None = None) -> tuple[dict, list[dict]]:
+    """Build a reply draft from the original message headers."""
+    orig = read_message(cfg, uid, folder, max_chars=1)
+    own = str(cfg["address"]).strip().lower()
+    to_list = [addr for addr in parse_addresses(orig.get("reply_to") or orig.get("from")) if addr != own]
+    if not to_list:
+        raise SendValidationError("cannot determine a reply recipient")
+    cc_list: list[str] = []
+    if reply_all:
+        seen = set(to_list) | {own}
+        for addr in parse_addresses(f"{orig.get('to', '')},{orig.get('cc', '')}"):
+            if addr not in seen:
+                seen.add(addr)
+                cc_list.append(addr)
+    subject = orig.get("subject") or ""
+    if not subject.lower().startswith("re:"):
+        subject = f"Re: {subject}"
+    in_reply_to = orig.get("message_id") or None
+    refs = str(orig.get("references") or "").split()
+    if in_reply_to and in_reply_to not in refs:
+        refs.append(in_reply_to)
+    return compose_draft(cfg, to=to_list, cc=cc_list, bcc=None, subject=subject, body=body,
+                         attachments=attachments, reply_to=None, in_reply_to=in_reply_to,
+                         references=refs, roots=roots, max_total_bytes=max_total_bytes)
+
+
+def build_mime(draft: dict, loaded: list[dict] | None, *, message_id: str, date: str) -> bytes:
+    """Build the exact MIME bytes for sending and for the Sent copy append."""
+    import mimetypes
+
+    msg = EmailMessage()
+    msg["From"] = draft["from"]
+    if draft.get("to"):
+        msg["To"] = ", ".join(draft["to"])
+    if draft.get("cc"):
+        msg["Cc"] = ", ".join(draft["cc"])
+    if draft.get("reply_to"):
+        msg["Reply-To"] = draft["reply_to"]
+    if draft.get("in_reply_to"):
+        msg["In-Reply-To"] = draft["in_reply_to"]
+    if draft.get("references"):
+        msg["References"] = " ".join(draft["references"])
+    msg["Subject"] = draft.get("subject") or ""
+    msg["Date"] = date
+    msg["Message-ID"] = message_id
+    msg.set_content(draft.get("body") or "")
+    for item in loaded or []:
+        ctype, encoding = mimetypes.guess_type(item["name"])
+        if ctype is None or encoding is not None:
+            ctype = "application/octet-stream"
+        maintype, _, subtype = ctype.partition("/")
+        msg.add_attachment(item["bytes"], maintype=maintype, subtype=subtype or "octet-stream",
+                           filename=item["name"])
+    return msg.as_bytes(policy=policy.SMTP)
+
+
+def _send_receipt(draft: dict, *, status: str, preview_digest: str, idempotency_key: str,
+                  message_id: str | None = None, sent_uid: str | None = None,
+                  appended: bool = False, already_sent: bool = False) -> dict:
+    """Agent-visible receipt. Bcc stays in the ledger and envelope only."""
+    receipt = {
+        "status": status,
+        "hash_version": HASH_VERSION,
+        "preview_hash": preview_digest,
+        "idempotency_key": idempotency_key,
+        "from": draft.get("from"),
+        "to": list(draft.get("to") or []),
+        "cc": list(draft.get("cc") or []),
+        "subject": draft.get("subject") or "",
+        "attachments": [dict(item) for item in draft.get("attachments") or []],
+        "already_sent": already_sent,
+        "appended": appended,
+    }
+    if message_id:
+        receipt["message_id"] = message_id
+    receipt["sent_uid"] = sent_uid
+    return receipt
+
+
+def preview_send(cfg: dict, draft: dict, loaded: list[dict] | None, *, idempotency_key: str,
+                 approval_ref: str | None = None, state_dir: Path | None = None) -> dict:
+    """Dry-run: hash the draft and store a previewed ledger row. Sends nothing."""
+    if not idempotency_key:
+        raise SendValidationError("an idempotency key is required")
+    digest = preview_hash(draft)
+    ledger = SendLedger(state_dir)
+    ledger.record_preview(
+        idempotency_key,
+        digest,
+        approval_ref=approval_ref,
+        account=draft.get("account"),
+        envelope={"to": list(draft["to"]), "cc": list(draft["cc"]), "bcc": list(draft["bcc"])},
+        subject_hash=subject_fingerprint(draft.get("subject") or ""),
+        attachments=[dict(item) for item in draft.get("attachments") or []],
+        recipient_count=len(draft["to"]) + len(draft["cc"]) + len(draft["bcc"]),
+    )
+    receipt = _send_receipt(draft, status="previewed", preview_digest=digest,
+                            idempotency_key=idempotency_key)
+    receipt["dry_run"] = True
+    if approval_ref:
+        receipt["approval_ref"] = str(approval_ref)
+    return receipt
+
+
+def confirm_send(cfg: dict, draft: dict, loaded: list[dict] | None, *, idempotency_key: str,
+                 confirm_hash: str, approval_ref: str | None = None, state_dir: Path | None = None,
+                 verify_attempts: int = DEFAULT_VERIFY_ATTEMPTS,
+                 verify_delay: float = DEFAULT_VERIFY_DELAY) -> dict:
+    """Send a previewed draft once and verify the Sent copy.
+
+    The key must have a previewed row with the same preview hash. Definite
+    pre-DATA SMTP failures record send_failed; any failure after message data
+    begins records send_unknown. Neither is retried automatically.
+    """
+    if not idempotency_key:
+        raise SendValidationError("an idempotency key is required")
+    digest = preview_hash(draft)
+    if not confirm_hash or digest != confirm_hash:
+        raise PreviewMismatch("confirm hash does not match the draft content")
+    ledger = SendLedger(state_dir)
+    ledger.recover_stale()
+    message_id = make_msgid(domain=(str(cfg.get("address", "")).split("@")[-1] or "localhost"))
+    date = formatdate(localtime=False)
+    mime = build_mime(draft, loaded, message_id=message_id, date=date)
+    recipients = list(draft["to"]) + list(draft["cc"]) + list(draft["bcc"])
+    try:
+        ledger.begin_send(idempotency_key, confirm_hash, approval_ref=approval_ref,
+                          message_id=message_id, date=date)
+    except DuplicateSend as exc:
+        old = dict(exc.receipt or ledger.lookup(idempotency_key) or {})
+        return _send_receipt(draft, status="already_sent",
+                             preview_digest=old.get("preview_hash", digest),
+                             idempotency_key=idempotency_key, message_id=old.get("message_id"),
+                             sent_uid=old.get("sent_uid"), already_sent=True)
+    try:
+        try:
+            smtp = smtp_connect(cfg)
+        except AuthRequired as exc:
+            raise SendFailed("SMTP authentication failed") from exc
+        except Exception as exc:
+            raise SendFailed(f"SMTP connection failed: {type(exc).__name__}") from exc
+        try:
+            try:
+                code, _ = smtp.mail(draft["from"])
+                if code != 250:
+                    raise SendFailed(f"SMTP MAIL FROM refused: {code}")
+                for rcpt in recipients:
+                    code, _ = smtp.rcpt(rcpt)
+                    if code not in (250, 251):
+                        raise SendFailed(f"SMTP RCPT TO refused: {code}")
+            except SendFailed:
+                raise
+            except Exception as exc:
+                raise SendFailed(f"SMTP pre-data failure: {type(exc).__name__}") from exc
+            try:
+                code, _ = smtp.data(mime)
+                if code != 250:
+                    raise SendOutcomeUnknown(f"SMTP DATA returned {code}; outcome unknown")
+            except SendOutcomeUnknown:
+                raise
+            except Exception as exc:
+                raise SendOutcomeUnknown(f"SMTP failure after data started: {type(exc).__name__}") from exc
+        finally:
+            with contextlib.suppress(Exception):
+                smtp.quit()
+    except SendFailed as exc:
+        ledger.mark_failed(idempotency_key, "send_failed")
+        raise exc
+    except SendOutcomeUnknown as exc:
+        ledger.mark_unknown(idempotency_key, str(exc)[:200])
+        raise exc
+    result = verify_sent(cfg, message_id=message_id, mime_bytes=mime, ledger=ledger,
+                         key=idempotency_key, attempts=verify_attempts, delay=verify_delay)
+    receipt = _send_receipt(draft, status=result["status"], preview_digest=digest,
+                            idempotency_key=idempotency_key, message_id=message_id,
+                            sent_uid=result.get("sent_uid"), appended=bool(result.get("appended")))
+    if result["status"] != "sent_verified":
+        receipt["error"] = result.get("error", "sent copy not found")
+    return receipt
+
+
+def verify_sent_by_key(cfg: dict, key: str, *, state_dir: Path | None = None,
+                       attempts: int = DEFAULT_VERIFY_ATTEMPTS,
+                       delay: float = DEFAULT_VERIFY_DELAY) -> dict:
+    """Recheck Sent for the message recorded under this idempotency key."""
+    ledger = SendLedger(state_dir)
+    row = ledger.lookup(key)
+    if row is None:
+        raise MailError(f"unknown idempotency key {key!r}")
+    message_id = row.get("message_id")
+    if not message_id or row.get("state") == "previewed":
+        raise SendBlocked(f"idempotency key {key!r} has no sent message to verify")
+    if row.get("state") == "sent_verified":
+        found = False
+        with contextlib.suppress(Exception):
+            found = bool(_find_sent_uid(cfg, cfg.get("sent", "Sent"), message_id))
+        return {"status": "sent_verified", "message_id": message_id, "sent_uid": row.get("sent_uid"),
+                "appended": False, "already_sent": True, "sent_copy_found": found}
+    result = verify_sent(cfg, message_id=message_id, mime_bytes=None, ledger=ledger, key=key,
+                         attempts=attempts, delay=delay)
+    result["already_sent"] = False
+    return result
+
+
 __all__ = [
+    "ATTACHMENT_MAX_TOTAL_BYTES",
     "AuthRequired",
     "ConfigError",
     "DuplicateSend",
@@ -963,24 +1341,38 @@ __all__ = [
     "MailError",
     "PreviewMismatch",
     "SendBlocked",
+    "SendFailed",
     "SendLedger",
+    "SendOutcomeUnknown",
+    "SendValidationError",
     "STATE_DIR",
     "account_config",
     "config_path",
     "account_summary",
+    "attachment_metadata",
     "audit",
+    "build_mime",
+    "compose_draft",
+    "compose_reply",
+    "confirm_send",
+    "default_attachment_roots",
     "health",
     "imap_connect",
     "list_folders",
     "list_messages",
     "load_accounts",
+    "load_attachments",
     "open_folder",
+    "parse_addresses",
     "preview_hash",
+    "preview_send",
     "query_fingerprint",
     "read_message",
     "search_messages",
     "select_account",
     "smtp_connect",
     "state_lock",
+    "subject_fingerprint",
     "verify_sent",
+    "verify_sent_by_key",
 ]

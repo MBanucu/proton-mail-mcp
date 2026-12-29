@@ -25,15 +25,17 @@ import imaplib
 import json
 import os
 import re
-import smtplib
 import ssl
+import time
 from email.header import decode_header, make_header
 from email.message import EmailMessage
-from email.utils import parseaddr, parsedate_to_datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
+
+import mail_core
 
 CONFIG = Path(os.environ.get("PROTON_MCP_CONFIG", "~/.config/proton-mail-mcp/accounts.json")).expanduser()
 BRIDGE_CERT = Path("~/.config/protonmail/bridge-v3/cert.pem").expanduser()
@@ -65,7 +67,9 @@ mcp = FastMCP("mail", instructions=(
     "Call list_accounts first to learn account names; every other tool takes an "
     "`account` argument (defaults to the first account). Folder names are IMAP "
     "names such as INBOX, Sent, Drafts, Trash (Proton) or INBOX, [Gmail]/Sent Mail, [Gmail]/Trash (Gmail); "
-    "call list_folders to see them."
+    "call list_folders to see them. Sending is guarded: call send_email_safe or reply_safe "
+    "with dry_run=true first, show the preview to the human for approval, then call again with "
+    "dry_run=false and confirm_hash=<preview_hash> and the same idempotency_key."
 ))
 
 
@@ -136,18 +140,6 @@ def _imap_connect(acct: dict) -> imaplib.IMAP4:
             conn.starttls(_ssl_ctx(acct))
     conn.login(acct.get("login") or acct["email"], acct["password"])
     return conn
-
-
-def _smtp_connect(acct: dict) -> smtplib.SMTP:
-    c = _cfg(acct)
-    if c["smtp_ssl"]:
-        s = smtplib.SMTP_SSL(c["smtp_host"], c["smtp_port"], timeout=60, context=_ssl_ctx(acct))
-    else:
-        s = smtplib.SMTP(c["smtp_host"], c["smtp_port"], timeout=60)
-        if c.get("smtp_starttls", True):
-            s.starttls(context=_ssl_ctx(acct))
-    s.login(acct.get("login") or acct["email"], acct["password"])
-    return s
 
 
 def _quote(folder: str) -> str:
@@ -311,45 +303,129 @@ def read_message(uid: str, account: str | None = None, folder: str = "INBOX", ma
         return out
 
 
-@mcp.tool()
-def send_email(to: str, subject: str, body: str, account: str | None = None, cc: str = "", bcc: str = "",
-               html: bool = False, in_reply_to: str = "") -> str:
-    """Send an email from the given account. `to`/`cc`/`bcc` are comma-separated addresses.
-    Set `in_reply_to` to a Message-ID to thread as a reply."""
-    acct = _account(account)
-    msg = EmailMessage()
-    msg["From"] = acct["email"]
-    msg["To"] = to
-    if cc:
-        msg["Cc"] = cc
-    msg["Subject"] = subject
-    if in_reply_to:
-        msg["In-Reply-To"] = in_reply_to
-        msg["References"] = in_reply_to
-    if html:
-        msg.set_content(_strip_html(body))
-        msg.add_alternative(body, subtype="html")
-    else:
-        msg.set_content(body)
-    rcpts = [parseaddr(a)[1] for a in re.split(r"[,;]", f"{to},{cc},{bcc}") if a.strip()]
-    with _smtp_connect(acct) as s:
-        s.send_message(msg, from_addr=acct["email"], to_addrs=rcpts)
-    return f"Sent to {', '.join(rcpts)} from {acct['email']}"
+# --------------------------------------------------------------------------- guarded send tools
+# The old unguarded send_email / reply_to_message tools are removed. No path in
+# this server can send mail without a preview hash, a matching confirm hash and
+# an idempotency key from the shared mail_core.
+def _safe_account(account: str | None) -> dict:
+    return mail_core.account_config(_account(account))
+
+
+def _draft_fields(draft: dict, key: str) -> dict:
+    return {
+        "account": draft.get("from"),
+        "idempotency_key": key,
+        "preview_hash": mail_core.preview_hash(draft),
+        "hash_version": mail_core.HASH_VERSION,
+        "to": list(draft.get("to") or []),
+        "cc": list(draft.get("cc") or []),
+        "bcc_count": len(draft.get("bcc") or []),
+        "subject_hash": mail_core.subject_fingerprint(draft.get("subject") or ""),
+        "attachments": [dict(item) for item in draft.get("attachments") or []],
+    }
+
+
+def _mcp_audit(action: str, result: str, started: float, **fields: Any) -> None:
+    try:
+        mail_core.audit(action, actor=os.environ.get("PROTON_MAIL_ACTOR") or "unknown",
+                        transport="mcp", result=result,
+                        duration_ms=round((time.monotonic() - started) * 1000, 1), **fields)
+    except Exception:
+        pass  # an audit failure must not hide the tool result
+
+
+def _run_guarded(action: str, key: str, dry_run: bool, confirm_hash: str, approval_ref: str, loader) -> dict:
+    started = time.monotonic()
+    draft: dict | None = None
+    try:
+        cfg, draft, loaded = loader()
+        if dry_run:
+            receipt = mail_core.preview_send(cfg, draft, loaded, idempotency_key=key,
+                                             approval_ref=approval_ref or None)
+            receipt["dry_run"] = True
+            result = "previewed"
+        else:
+            if not confirm_hash:
+                raise mail_core.SendValidationError("confirm_hash is required when dry_run is false")
+            receipt = mail_core.confirm_send(cfg, draft, loaded, idempotency_key=key,
+                                             confirm_hash=confirm_hash, approval_ref=approval_ref or None)
+            result = receipt.get("status", "error")
+    except mail_core.DuplicateSend as exc:
+        old = exc.receipt or {}
+        fields = _draft_fields(draft, key) if draft else {"idempotency_key": key}
+        _mcp_audit(action, "already_sent", started, **fields)
+        return {"status": "already_sent", "already_sent": True, "idempotency_key": key,
+                "preview_hash": old.get("preview_hash"), "message_id": old.get("message_id"),
+                "sent_uid": old.get("sent_uid")}
+    except Exception as exc:
+        fields = _draft_fields(draft, key) if draft else {"idempotency_key": key}
+        fields["error_code"] = getattr(exc, "code", type(exc).__name__)
+        _mcp_audit(action, "fail", started, **fields)
+        raise
+    fields = _draft_fields(draft, key)
+    fields.update({"message_id": receipt.get("message_id"), "sent_uid": receipt.get("sent_uid"),
+                   "appended": receipt.get("appended", False)})
+    if approval_ref:
+        fields["approval_ref"] = str(approval_ref)
+    if receipt.get("error"):
+        fields["error"] = str(receipt["error"])[:160]
+    _mcp_audit(action, result, started, **fields)
+    return receipt
 
 
 @mcp.tool()
-def reply_to_message(uid: str, body: str, account: str | None = None, folder: str = "INBOX",
-                     reply_all: bool = False) -> str:
-    """Reply to a message by uid (quotes nothing; write the full reply in `body`)."""
-    acct = _account(account)
-    orig = read_message(uid, account, folder, max_chars=1)
-    to = orig["reply_to"] or orig["from"]
-    cc = ""
-    if reply_all:
-        others = [a for a in re.split(r"[,;]", f"{orig['to']},{orig['cc']}") if a.strip() and acct["email"] not in a]
-        cc = ", ".join(others)
-    subj = orig["subject"] if orig["subject"].lower().startswith("re:") else f"Re: {orig['subject']}"
-    return send_email(to, subj, body, account, cc=cc, in_reply_to=orig["message_id"])
+def send_email_safe(to: str, subject: str, body: str, idempotency_key: str, dry_run: bool,
+                    confirm_hash: str = "", account: str | None = None, cc: str = "", bcc: str = "",
+                    attachments: list[str] | None = None, in_reply_to: str = "",
+                    approval_ref: str = "") -> dict:
+    """Guarded send. Call with dry_run=true first: it returns preview_hash and sends nothing.
+    Show the preview to the human for approval, then call again with dry_run=false,
+    confirm_hash=<preview_hash> and the same idempotency_key to send once. Attachments are
+    absolute paths inside the allowed roots. Returns a receipt (status, preview_hash,
+    message_id, sent_uid, already_sent). Bcc is not echoed in the receipt."""
+
+    def loader():
+        cfg = _safe_account(account)
+        draft, loaded = mail_core.compose_draft(
+            cfg, to=to, cc=cc, bcc=bcc, subject=subject, body=body, attachments=attachments,
+            in_reply_to=in_reply_to or None,
+            references=[in_reply_to] if in_reply_to else None)
+        return cfg, draft, loaded
+
+    return _run_guarded("send", idempotency_key, dry_run, confirm_hash, approval_ref, loader)
+
+
+@mcp.tool()
+def reply_safe(uid: str, body: str, idempotency_key: str, dry_run: bool, confirm_hash: str = "",
+               account: str | None = None, folder: str = "INBOX", reply_all: bool = False,
+               attachments: list[str] | None = None, approval_ref: str = "") -> dict:
+    """Guarded reply by uid (quotes nothing; write the full reply in body). Call with
+    dry_run=true first to get preview_hash, then dry_run=false with confirm_hash=<preview_hash>
+    and the same idempotency_key. Returns a receipt."""
+
+    def loader():
+        cfg = _safe_account(account)
+        draft, loaded = mail_core.compose_reply(
+            cfg, uid, body=body, folder=folder, reply_all=reply_all, attachments=attachments)
+        return cfg, draft, loaded
+
+    return _run_guarded("reply", idempotency_key, dry_run, confirm_hash, approval_ref, loader)
+
+
+@mcp.tool()
+def verify_sent(key: str, account: str | None = None, attempts: int = 5, delay: float = 1.0) -> dict:
+    """Recheck the Sent folder for the message recorded under an idempotency key."""
+    started = time.monotonic()
+    try:
+        cfg = _safe_account(account)
+        receipt = mail_core.verify_sent_by_key(cfg, key, attempts=attempts, delay=delay)
+    except Exception as exc:
+        _mcp_audit("verify", "fail", started, idempotency_key=key,
+                   error_code=getattr(exc, "code", type(exc).__name__))
+        raise
+    _mcp_audit("verify", receipt.get("status", "error"), started, idempotency_key=key,
+               message_id=receipt.get("message_id"), sent_uid=receipt.get("sent_uid"))
+    return receipt
 
 
 @mcp.tool()

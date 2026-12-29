@@ -22,7 +22,7 @@ In Abrar's setup this server is the single mail connector for his agentic tools.
 
   An optional `login` field is the IMAP/SMTP username when it differs from the From address (custom-domain aliases).
 - IMAP access goes through a small `_Imap` context manager that selects a folder (read-only unless a tool must change flags) and always logs out. Message lists fetch only `FLAGS` and the From/To/Subject/Date headers for the last N UIDs; `read_message` fetches the full RFC822 body, prefers the `text/plain` part and falls back to HTML stripped to text, truncating at `max_chars`.
-- Tools: `list_accounts`, `list_folders` (with message/unread counts), `list_messages`, `search_messages` (IMAP `SUBJECT OR BODY`, plus `FROM` and `SINCE` filters), `read_message`, `send_email` (comma-separated to/cc/bcc, optional HTML with an automatic plain-text alternative, `In-Reply-To`/`References` threading), `reply_to_message` (reply or reply-all, `Re:` prefix), `mark_message` (seen/flagged), `move_message` (IMAP `MOVE`, falling back to copy + delete + expunge), `delete_message` (move to the provider's Trash), `save_draft` (IMAP `APPEND` with the `\Draft` flag).
+- Tools: `list_accounts`, `list_folders` (with message/unread counts), `list_messages`, `search_messages` (IMAP `SUBJECT OR BODY`, plus `FROM` and `SINCE` filters), `read_message`, `send_email_safe` and `reply_safe` (guarded send: dry-run preview hash, confirm hash and idempotency key, via `mail_core`), `verify_sent` (recheck the Sent copy by idempotency key), `mark_message` (seen/flagged), `move_message` (IMAP `MOVE`, falling back to copy + delete + expunge), `delete_message` (move to the provider's Trash), `save_draft` (IMAP `APPEND` with the `\Draft` flag). The old unguarded `send_email` and `reply_to_message` tools are removed.
 - Transports: `python server.py` speaks stdio. `python server.py --http [--host] [--port]` serves streamable HTTP at `/mcp` behind a Starlette middleware that requires `Authorization: Bearer $MCP_TOKEN`; `MCP_NOAUTH=1` disables the check for setups where the secret is in an unguessable URL path. DNS-rebinding protection is turned off because the public hostname is supplied by a proxy in front of the server.
 
 ### Login helpers
@@ -106,14 +106,14 @@ uv run mcp dev server.py                                           # MCP inspect
 uv run python -c "import server; print(server.list_accounts())"
 uv run python -c "import server; print(server.list_messages('personal', limit=5, unread_only=True))"
 uv run python -c "import server; print(server.search_messages('invoice', sender='billing', since='2026-01-01'))"
-uv run python -c "import server; print(server.send_email('user@example.com', 'Hi', 'Hello from the MCP', account='gmail'))"
+uv run python -c "import server; print(server.send_email_safe(to='user@example.com', subject='Hi', body='Hello from the MCP', idempotency_key='demo-1', dry_run=True))"
 ```
 
-Typical agent interaction: call `list_accounts`, then `list_messages(account="personal", unread_only=True)`, `read_message(uid="1234")`, and `reply_to_message(uid="1234", body="Thanks, received.")`.
+Typical agent interaction: call `list_accounts`, then `list_messages(account="personal", unread_only=True)`, `read_message(uid="1234")`. To send or reply, call `send_email_safe` or `reply_safe` with `dry_run=true` and an `idempotency_key`, show the preview to the human for approval, then call again with `dry_run=false`, `confirm_hash=<preview_hash>` and the same `idempotency_key`.
 
-## Read-only CLI (`proton_mail.py`, stage 1)
+## CLI (`proton_mail.py`)
 
-A shell route to the same accounts, so agents without an MCP client can read mail without driving a browser. Stage 1 is read-only: no send, move, delete or mark. `mail_core.py` holds the shared config, connection, health and audit code; the MCP server still uses its own helpers until stage 2 moves it onto the same core.
+A shell route to the same accounts, so agents without an MCP client can read and send mail without driving a browser. `mail_core.py` holds the shared config, connection, send safeguards, health and audit code; the MCP server calls the same core.
 
 ```
 python3 proton_mail.py health              # readiness checks, exit 4 when unhealthy
@@ -121,9 +121,17 @@ python3 proton_mail.py folders             # folder list with counts
 python3 proton_mail.py list --folder INBOX --limit 10 [--unread]
 python3 proton_mail.py search "invoice" [--from bill@example.com] [--since 2026-12-01]
 python3 proton_mail.py read 1234 --folder INBOX
+
+# guarded send: dry-run first, show the preview hash for approval, then confirm
+python3 proton_mail.py send --to jobs@example.com --subject "Application" --body-file body.txt \
+    --attach /abs/path/cv.pdf --idempotency-key 2026-12-app-1 --dry-run [--approval-ref MSG_ID]
+python3 proton_mail.py send --to jobs@example.com --subject "Application" --body-file body.txt \
+    --attach /abs/path/cv.pdf --idempotency-key 2026-12-app-1 --confirm <preview_hash>
+python3 proton_mail.py reply 1234 --body-file reply.txt --idempotency-key 2026-12-app-1-reply --dry-run
+python3 proton_mail.py verify 2026-12-app-1   # recheck the Sent copy
 ```
 
-Every command takes `--json`, `--account`, `--actor` and `--state-dir`. Exit codes: 0 success, 1 error, 2 validation, 4 unhealthy.
+Every command takes `--json`, `--account`, `--actor` and `--state-dir`. Exit codes: 0 success, 1 error, 2 validation, 3 already sent/duplicate, 4 unhealthy, 5 sent but Sent copy not verified, 6 send outcome unknown.
 
 Safety rules enforced in code:
 
@@ -132,17 +140,24 @@ Safety rules enforced in code:
 - Health checks are read-only: config, state dir and lock, hydroxide process, TCP to both ports, IMAP login and folder list, Sent present, SMTP login with NOOP. Nothing is sent.
 - `~/.local/state/proton-mail-mcp/audit.jsonl` (mode 600, rotated at 10 MB keeping 5 files) records one metadata-only line per command: timestamp, self-reported actor, action, account, folder, uid, counts, a truncated query hash, result and duration. It never records bodies, subjects, search text or credentials; `audit()` raises if a caller passes a body or subject.
 - The state lock uses `flock`, so a process killed by Android cannot leave sends or audit writes blocked.
+- Send safeguards: `--dry-run` stores a previewed row binding the idempotency key and the `v1` preview hash over account/From, normalized To/Cc/Bcc, reply headers, subject, body hash and ordered attachments (name/size/SHA-256). A real send needs the same key and hash; duplicate keys return the old receipt (`already_sent`), identical content under another key is refused for 30 days, and the ledger (`~/.local/state/proton-mail-mcp/send-ledger.json`, mode 600) stores no bodies.
+- Show the preview to the human for approval before `--confirm`. The tool cannot prove approval; the preview hash, idempotency key and one named sender are the control.
+- SMTP pre-DATA failures record `send_failed`; a timeout or disconnect after message data begins records `send_unknown`. Neither retries automatically.
+- After SMTP acceptance the tool waits briefly for the Sent copy, appends the exact MIME bytes once if the bridge did not save one, and reports `sent_verified` only when the Sent copy is found. Otherwise the result is `sent_unverified` and the key stays blocked.
+- Attachments must be absolute paths inside the allowed roots (`~/workspace/job-applications`, `~/workspace/agent-human-chat-environment-agents/freebuff-26`, `.../freebuff-27`, `~/workspace/designs`; override with `PROTON_MAIL_ATTACHMENT_ROOTS`). Symlink escapes, secret-looking files (`.env`, `accounts.json`, keys, tokens) and files over the 10 MB total cap (override with `PROTON_MAIL_MAX_ATTACHMENT_BYTES`) are refused.
 
-Tests: `python3 -m pytest -q tests/` (13 tests, no live mailbox; fake connections only).
+Tests: `python3 -m pytest -q tests/` (75 tests, no live mailbox; fake connections only).
 
 ## Project structure
 
 ```
 proton-mail-mcp/
-├── server.py            # FastMCP server: providers, IMAP/SMTP helpers, 11 tools, stdio/HTTP entrypoint
-├── mail_core.py         # shared read-only core: config, connections, health, audit, lock
-├── proton_mail.py       # read-only CLI (`proton-mail health|folders|list|search|read`)
+├── server.py            # FastMCP server: providers, IMAP helpers, read tools, guarded send tools, stdio/HTTP entrypoint
+├── mail_core.py         # shared core: config, connections, send safeguards, health, audit, lock
+├── proton_mail.py       # CLI (`proton-mail health|folders|list|search|read|send|reply|verify`)
 ├── tests/test_mail_core.py
+├── tests/test_send_safeguards.py
+├── tests/test_send_cli.py
 ├── auto_login.py        # official bridge login via pexpect + TOTP, writes accounts.json
 ├── hydroxide_login.py   # hydroxide login with CAPTCHA hand-off
 ├── captcha_webview.py   # WebKitGTK window that returns Proton's human-verification token
@@ -160,7 +175,8 @@ proton-mail-mcp/
 - Bridge passwords rotate when an account re-authenticates, so `accounts.json` must be rewritten (re-run the login script); the server re-reads the file on every call so no restart is needed.
 - All bridge traffic is plain or self-signed TLS on loopback; do not expose the bridge ports. Only the MCP HTTP port is meant to be proxied, and only with a token.
 - `search_messages` relies on server-side IMAP `SEARCH`; results and body matching depend on the bridge's search implementation. List and search are capped at 200 messages per call.
-- Attachments are reported by name only; there is no download or attach support.
-- `reply_to_message` quotes nothing from the original; the reply body must be complete.
+- `read_message` lists attachment names only; there is no download tool yet. Sending accepts attachments from the allowed roots.
+- `reply_safe` quotes nothing from the original; the reply body must be complete.
+- MCP callers must use the guarded tools: the old `send_email` and `reply_to_message` names are gone, so any agent whitelist that listed them must switch to `send_email_safe`, `reply_safe` and `verify_sent`.
 - `set_relay.sh` and the Postfix relay are specific to a self-hosted mailbox and require sudo; they are optional.
 - Anyone holding `MCP_TOKEN` (or reaching a `MCP_NOAUTH=1` endpoint) can read and send mail from every configured account.
